@@ -9,7 +9,7 @@ SCAN_INTERVAL = 2
 LOC_INTERVAL  = 30      # positionnement réseau (mode par défaut, éprouvé)
 GPS_INTERVAL  = 10      # mode --gps : lecture de la dernière position GPS (rapide, non bloquante)
 CELL_INTERVAL = 15      # lecture des antennes mobiles
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 ROUTE_INTERVAL = 3      # mode --route : une mesure de vibrations toutes les 3 s
 JOB_ID  = 4242          # identifiant du job Android d'envoi automatique
 
@@ -588,6 +588,8 @@ def cmd_export_gidat(a):
                           photo_sha256 FROM signalements WHERE id > ? ORDER BY id""", (etat[3],)):
             rec = {"t": "signal", "id": uid, "vu": vu, "type": typ, "note": note, "lat": lat, "lon": lon,
                    "prec": prec, "age": age, "prov": prov}
+            if photo and os.path.exists(photo) and os.path.getsize(photo) > 1_000_000:
+                photo, sha = _reduire_photo(con, photo) or (photo, sha)   # photo prise avant Pillow
             if photo and os.path.exists(photo) and os.path.getsize(photo) <= 8_000_000:
                 rec["photo_sha256"] = sha
                 rec["photo_b64"] = base64.b64encode(open(photo, "rb").read()).decode()
@@ -646,9 +648,29 @@ def _photo(uid):
         im = Image.open(brut); im.thumbnail((1600, 1600))
         im.convert("RGB").save(final, "JPEG", quality=80)
         os.remove(brut)
+    except ImportError:
+        os.replace(brut, final)
+        print("⚠ Pillow absent : photo gardée en taille réelle. Installe-le :  pkg install python-pillow")
     except Exception:
         os.replace(brut, final)
     return final
+
+def _reduire_photo(con, chemin):
+    """Réduit (1600 px, sans EXIF) une photo restée en taille réelle. Renvoie (chemin, sha) ou None."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        im = Image.open(chemin); im.thumbnail((1600, 1600))
+        tmp = chemin + ".tmp"
+        im.convert("RGB").save(tmp, "JPEG", quality=80)
+        os.replace(tmp, chemin)
+        sha = hashlib.sha256(open(chemin, "rb").read()).hexdigest()
+        con.execute("UPDATE signalements SET photo_sha256=? WHERE photo=?", (sha, chemin))
+        return chemin, sha
+    except Exception:
+        return None
 
 def cmd_signal(a):
     import uuid
@@ -885,6 +907,11 @@ def cmd_upgrade(a):
     subprocess.run(["install", "-m", "755", os.path.join(src, "bin", "wood"),
                     os.path.join(prefix, "bin", "wood")])
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--upgrade", "rich"])
+    try:
+        import PIL  # noqa: F401
+    except ImportError:
+        print("Installation de Pillow (réduction des photos de signalement)…")
+        subprocess.run(["pkg", "install", "-y", "python-pillow"])
     print("wood est à jour. Relance 'wood'.")
 
 # ---------- gabarit carte ----------
