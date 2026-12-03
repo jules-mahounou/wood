@@ -9,7 +9,7 @@ SCAN_INTERVAL = 2
 LOC_INTERVAL  = 30      # positionnement réseau (mode par défaut, éprouvé)
 GPS_INTERVAL  = 10      # mode --gps : lecture de la dernière position GPS (rapide, non bloquante)
 CELL_INTERVAL = 15      # lecture des antennes mobiles
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 
 # ---------- état partagé ----------
 _lock   = threading.Lock()
@@ -519,6 +519,29 @@ def cmd_export_gidat(a):
           f"{n['cell']} relevés d'antennes · {n['trace']} points de trace")
     return out
 
+def cmd_push(a):
+    """Exporte les nouveautés puis envoie TOUS les exports en attente à GIDAT par SSH
+    (ssh <hôte> ingest-wood < export). Un envoi raté reste en attente pour la fois suivante."""
+    import glob, shutil
+    hote = os.environ.get("WOOD_GIDAT_HOTE", "gidat")
+    cmd_export_gidat(a)
+    dossier = os.path.expanduser("~/.wood/gidat")
+    envoyes = os.path.join(dossier, "envoyes")
+    os.makedirs(envoyes, exist_ok=True)
+    attente = sorted(glob.glob(os.path.join(dossier, "*.jsonl")))
+    if not attente:
+        print("Rien à envoyer."); return
+    for f in attente:
+        taille = os.path.getsize(f) / 1e6
+        print(f"\n→ envoi de {os.path.basename(f)} ({taille:.1f} Mo) vers « {hote} »…")
+        with open(f, "rb") as fh:
+            r = subprocess.run(["ssh", hote, "ingest-wood"], stdin=fh)
+        if r.returncode != 0:
+            print(f"✗ échec de l'envoi (code {r.returncode}). L'export reste en attente : relance 'wood push'.")
+            return
+        shutil.move(f, os.path.join(envoyes, os.path.basename(f)))
+    print(f"\n✔ {len(attente)} export(s) envoyé(s) à GIDAT.")
+
 def cmd_export(a):
     if a.format == "gidat":
         return cmd_export_gidat(a)
@@ -691,13 +714,15 @@ def main():
     pe = sub.add_parser("export", help="exporte la base (csv/json/gpx, ou gidat : pseudonymisé et incrémental)")
     pe.add_argument("format", nargs="?", default="csv", choices=["csv", "json", "gpx", "gidat"])
     pe.add_argument("--tout", action="store_true", help="gidat : tout réexporter depuis le début")
+    pp = sub.add_parser("push", help="exporte et envoie les nouveaux relevés à GIDAT (ssh gidat)")
+    pp.add_argument("--tout", action="store_true", help="tout réexporter depuis le début")
     pt = sub.add_parser("track", help="suit le signal d'une borne (BSSID)")
     pt.add_argument("bssid")
     sub.add_parser("update", help="met à jour wood depuis GitHub")
     sub.add_parser("upgrade", help="met à jour wood depuis GitHub (alias)")
     a = p.parse_args()
     cmds = {"live": cmd_live, "scan": cmd_scan, "stats": cmd_stats, "channels": cmd_channels,
-            "twins": cmd_twins, "map": cmd_map, "export": cmd_export, "track": cmd_track,
+            "twins": cmd_twins, "map": cmd_map, "export": cmd_export, "push": cmd_push, "track": cmd_track,
             "update": cmd_upgrade, "upgrade": cmd_upgrade}
     cmds.get(a.cmd, cmd_live)(a)
 

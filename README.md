@@ -70,6 +70,7 @@ le vrai sniffing continu demanderait le root + une puce compatible.)
 | `wood map`          | génère une carte HTML des bornes géolocalisées               |
 | `wood export csv`   | exporte la base (`csv`, `json` ou `gpx`)                      |
 | `wood export gidat` | export **pseudonymisé et incrémental** pour GIDAT-BJ          |
+| `wood push`         | exporte et **envoie** les nouveaux relevés à GIDAT (via SSH)  |
 | `wood upgrade`      | met à jour wood depuis GitHub (git pull + réinstallation)    |
 
 Après la première installation, plus besoin de refaire `git pull` à la main :
@@ -102,6 +103,11 @@ géolocalisés depuis le dernier export, minimisés **sur le téléphone** :
 - les antennes mobiles et la trace du parcours sont incluses.
 
 `wood export gidat --tout` réexporte tout depuis le début.
+
+`wood push` fait l'export **et** l'envoie au serveur GIDAT par SSH (hôte `gidat` de
+`~/.ssh/config`, modifiable avec la variable `WOOD_GIDAT_HOTE`). Les exports envoyés sont
+rangés dans `~/.wood/gidat/envoyes/` ; un envoi raté reste en attente et sera retenté au
+prochain `wood push`. Le serveur ignore les relevés déjà reçus.
 
 Pour collecter écran éteint :
 
