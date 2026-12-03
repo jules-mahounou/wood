@@ -60,7 +60,8 @@ le vrai sniffing continu demanderait le root + une puce compatible.)
 | `wood`              | **dashboard temps réel** (bornes triées par signal, live)    |
 | `wood --open`       | dashboard, seulement les réseaux ouverts                     |
 | `wood --ch 6`       | dashboard, seulement le canal 6                              |
-| `wood --gps`        | dashboard, position GPS si disponible (repli réseau)         |
+| `wood --gps`        | dashboard, position GPS si disponible (repli réseau), garde le téléphone éveillé |
+| `wood --wake`       | dashboard, garde le téléphone éveillé (écran éteint)          |
 | `wood --sans-cell`  | dashboard, sans relever les antennes mobiles                 |
 | `wood scan`         | un scan unique immédiat, l'affiche et l'enregistre           |
 | `wood stats`        | bilan : bornes uniques, répartition par sécurité, top bornes |
@@ -71,6 +72,8 @@ le vrai sniffing continu demanderait le root + une puce compatible.)
 | `wood export csv`   | exporte la base (`csv`, `json` ou `gpx`)                      |
 | `wood export gidat` | export **pseudonymisé et incrémental** pour GIDAT-BJ          |
 | `wood push`         | exporte et **envoie** les nouveaux relevés à GIDAT (via SSH)  |
+| `wood auto on`      | envoi **automatique** quotidien (en Wi-Fi et en charge)        |
+| `wood auto status`  | état de l'envoi automatique + journal (`off` pour l'arrêter)  |
 | `wood upgrade`      | met à jour wood depuis GitHub (git pull + réinstallation)    |
 
 Après la première installation, plus besoin de refaire `git pull` à la main :
@@ -109,7 +112,14 @@ géolocalisés depuis le dernier export, minimisés **sur le téléphone** :
 rangés dans `~/.wood/gidat/envoyes/` ; un envoi raté reste en attente et sera retenté au
 prochain `wood push`. Le serveur ignore les relevés déjà reçus.
 
-Pour collecter écran éteint :
+### Envoi automatique
+
+`wood auto on` crée une clé SSH dédiée (`~/.ssh/wood_push`, sans passphrase) et programme un
+envoi quotidien **uniquement en Wi-Fi et en charge**. La commande affiche la ligne à ajouter sur
+le serveur : elle limite cette clé à la seule commande `ingest-wood` (pas de shell, pas de
+redirection). Si le téléphone est perdu, il suffit de supprimer cette ligne sur le serveur.
+
+Pour collecter écran éteint (automatique avec `--gps` ou `--wake`) :
 
 ```bash
 termux-wake-lock
