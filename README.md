@@ -10,9 +10,13 @@ permanence dans l'air — et enregistre, avec ta position GPS et l'heure :
 - l'identifiant matériel de la borne (BSSID),
 - le canal et la fréquence,
 - le type de sécurité (ouvert / WEP / WPA2 / WPA3),
-- la puissance du signal (RSSI).
+- la puissance du signal (RSSI),
+- la **qualité de la position** (précision, âge, source réseau/GPS, vitesse),
+- et, depuis la v0.4, les **antennes mobiles** captées (opérateur MCC-MNC, 2G/3G/4G/5G,
+  identifiant de cellule, puissance du signal) ainsi que la **trace du parcours**.
 
-Tout est rangé dans une base SQLite locale (`~/.wood/wood.db`).
+Tout est rangé dans une base SQLite locale (`~/.wood/wood.db`). Les bases des versions
+précédentes sont mises à niveau automatiquement, sans perte.
 
 > **Cadre légal.** `wood` est 100 % passif : il ne fait que *recevoir* des
 > ondes diffusées publiquement, exactement comme ton téléphone quand il liste
@@ -56,6 +60,8 @@ le vrai sniffing continu demanderait le root + une puce compatible.)
 | `wood`              | **dashboard temps réel** (bornes triées par signal, live)    |
 | `wood --open`       | dashboard, seulement les réseaux ouverts                     |
 | `wood --ch 6`       | dashboard, seulement le canal 6                              |
+| `wood --gps`        | dashboard, position GPS si disponible (repli réseau)         |
+| `wood --sans-cell`  | dashboard, sans relever les antennes mobiles                 |
 | `wood scan`         | un scan unique immédiat, l'affiche et l'enregistre           |
 | `wood stats`        | bilan : bornes uniques, répartition par sécurité, top bornes |
 | `wood channels`     | histogramme d'occupation des canaux                          |
@@ -63,6 +69,7 @@ le vrai sniffing continu demanderait le root + une puce compatible.)
 | `wood track <BSSID>`| suit le signal d'une borne précise (plus fort = plus proche) |
 | `wood map`          | génère une carte HTML des bornes géolocalisées               |
 | `wood export csv`   | exporte la base (`csv`, `json` ou `gpx`)                      |
+| `wood export gidat` | export **pseudonymisé et incrémental** pour GIDAT-BJ          |
 | `wood upgrade`      | met à jour wood depuis GitHub (git pull + réinstallation)    |
 
 Après la première installation, plus besoin de refaire `git pull` à la main :
@@ -73,6 +80,28 @@ un simple `wood upgrade` (ou `wood update`) récupère la dernière version.
 La colonne **Borne** affiche le constructeur quand le préfixe de la MAC (OUI)
 est connu, sinon la MAC brute. Pour enrichir la reconnaissance, dépose un
 fichier `~/.wood/oui.csv` au format `AABBCC,Constructeur` (une ligne par OUI).
+
+### Position : réseau ou GPS
+
+Par défaut, `wood` utilise le positionnement **réseau** (rapide, ne bloque jamais le scan,
+précision souvent de 20 à plusieurs centaines de mètres). Avec `wood --gps`, il lit la
+**dernière position GPS connue** : c'est immédiat et bien plus précis, **à condition que le
+GPS du téléphone travaille** (par exemple une appli de navigation ouverte pendant le trajet).
+Sinon il se replie sur le réseau. Chaque relevé garde sa précision, sa source et l'âge de la
+position : `wood stats` affiche la qualité obtenue.
+
+### Export GIDAT
+
+`wood export gidat` écrit dans `~/.wood/gidat/` uniquement les **nouveaux** relevés
+géolocalisés depuis le dernier export, minimisés **sur le téléphone** :
+
+- le BSSID est remplacé par un pseudonyme HMAC-SHA256 (clé secrète locale
+  `~/.wood/gidat.key`, à ne jamais partager) : on peut compter les bornes et suivre leur
+  évolution sans pouvoir les identifier ;
+- le SSID n'est jamais exporté (seulement « masqué : oui / non ») ;
+- les antennes mobiles et la trace du parcours sont incluses.
+
+`wood export gidat --tout` réexporte tout depuis le début.
 
 Pour collecter écran éteint :
 

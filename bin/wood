@@ -1,17 +1,23 @@
 #!/data/data/com.termux/files/usr/bin/env python3
 # wood — collecteur passif de beacons Wi-Fi + GPS, temps réel (Termux)
 import json, subprocess, sqlite3, time, sys, os, argparse, threading, csv as _csv
+import hmac, hashlib, secrets, math
 from datetime import datetime, timezone
 
 DB = os.path.expanduser("~/.wood/wood.db")
 SCAN_INTERVAL = 2
-LOC_INTERVAL  = 30
-VERSION = "0.3.0"
+LOC_INTERVAL  = 30      # positionnement réseau (mode par défaut, éprouvé)
+GPS_INTERVAL  = 10      # mode --gps : lecture de la dernière position GPS (rapide, non bloquante)
+CELL_INTERVAL = 15      # lecture des antennes mobiles
+VERSION = "0.4.0"
 
 # ---------- état partagé ----------
 _lock   = threading.Lock()
 _store  = {}   # bssid -> {bssid, ssid, canal, securite, rssi, freq, vu_count, last}
-_pos    = {"lat": None, "lon": None, "prec": None}
+_pos    = {"lat": None, "lon": None, "prec": None, "t": None, "provider": None, "vitesse": None}
+_session = {"id": None}
+_cells  = {"n": 0, "dernier": None}   # dernier = (type, dbm, mcc, mnc)
+_opts   = {"gps": False, "cell": True}
 _stop   = threading.Event()
 _filtre = {"open": False, "ch": None}
 
@@ -44,8 +50,54 @@ def connexion():
         vu_le TEXT, bssid TEXT, ssid TEXT, canal INTEGER,
         freq INTEGER, rssi INTEGER, securite TEXT,
         lat REAL, lon REAL, precision_m REAL)""")
+    # v0.4 : qualité de la position + sessions (colonnes ajoutées sans toucher aux anciennes données)
+    existantes = {r[1] for r in con.execute("PRAGMA table_info(releves)")}
+    for col, typ in (("pos_age_s", "REAL"), ("provider", "TEXT"),
+                     ("vitesse_ms", "REAL"), ("session_id", "INTEGER")):
+        if col not in existantes:
+            con.execute(f"ALTER TABLE releves ADD COLUMN {col} {typ}")
+    con.executescript("""
+        CREATE TABLE IF NOT EXISTS sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, debut TEXT, fin TEXT,
+            version TEXT, mode_position TEXT);
+        CREATE TABLE IF NOT EXISTS traces (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, vu_le TEXT,
+            lat REAL, lon REAL, precision_m REAL, vitesse_ms REAL, provider TEXT);
+        CREATE TABLE IF NOT EXISTS cellules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, vu_le TEXT,
+            type TEXT, enregistree INTEGER, mcc INTEGER, mnc INTEGER,
+            cid INTEGER, tac INTEGER, pci INTEGER, arfcn INTEGER,
+            dbm INTEGER, niveau INTEGER,
+            lat REAL, lon REAL, precision_m REAL, pos_age_s REAL, brut TEXT);
+        CREATE TABLE IF NOT EXISTS export_etat (
+            cible TEXT PRIMARY KEY, releve INTEGER DEFAULT 0,
+            cellule INTEGER DEFAULT 0, trace INTEGER DEFAULT 0, le TEXT);
+        CREATE INDEX IF NOT EXISTS releves_bssid ON releves (bssid);
+    """)
     con.commit()
     return con
+
+def _maintenant():
+    return datetime.now(timezone.utc).isoformat()
+
+def session_debut(con, mode):
+    cur = con.execute("INSERT INTO sessions (debut, version, mode_position) VALUES (?,?,?)",
+                      (_maintenant(), VERSION, mode))
+    con.commit()
+    _session["id"] = cur.lastrowid
+
+def session_fin(con):
+    if _session["id"]:
+        con.execute("UPDATE sessions SET fin=? WHERE id=?", (_maintenant(), _session["id"]))
+        con.commit()
+
+def _pos_actuelle():
+    """Position courante + son âge (s) : un relevé fait 25 s après la dernière position
+    n'a pas la même valeur qu'un relevé fait 1 s après."""
+    with _lock:
+        p = dict(_pos)
+    age = round(time.monotonic() - p["t"], 1) if p["t"] is not None else None
+    return p["lat"], p["lon"], p["prec"], age, p["provider"], p["vitesse"]
 
 # ---------- helpers ----------
 def freq_vers_canal(mhz):
@@ -67,13 +119,17 @@ def scanner():
     d = cmd_json(["termux-wifi-scaninfo"])
     return d if isinstance(d, list) else []
 
-def position():
-    # Positionnement réseau : rapide, ne bloque pas le scan Wi-Fi (Termux:API
-    # ne traite qu'une requête à la fois). Précision grossière mais fonctionnelle.
-    loc = cmd_json(["termux-location", "-p", "network"], timeout=25)
+def position(provider="network", requete=None):
+    """Lit une position. Par défaut : réseau (rapide, éprouvé, ne bloque pas le scan).
+    requete='last' : dernière position connue du fournisseur, renvoyée immédiatement.
+    Renvoie (lat, lon, précision_m, âge_s, provider, vitesse_m_s)."""
+    args = ["termux-location", "-p", provider] + (["-r", requete] if requete else [])
+    loc = cmd_json(args, timeout=25)   # jamais de timeout court : couper la requête fait planter Termux:API
     if loc and loc.get("latitude") is not None:
-        return (loc.get("latitude"), loc.get("longitude"), loc.get("accuracy"))
-    return (None, None, None)
+        age = (loc.get("elapsedMs") or 0) / 1000
+        return (loc.get("latitude"), loc.get("longitude"), loc.get("accuracy"),
+                age, loc.get("provider") or provider, loc.get("speed"))
+    return (None,) * 6
 
 def norm(r):
     freq = r.get("frequency_mhz") or r.get("frequency")
@@ -96,14 +152,13 @@ def _boucle_scan(con):
     while not _stop.is_set():
         reseaux = scanner()
         vu = datetime.now(timezone.utc).isoformat()
-        with _lock:
-            lat, lon, prec = _pos["lat"], _pos["lon"], _pos["prec"]
+        lat, lon, prec, age, prov, vit = _pos_actuelle()
         rows = []
         for raw in reseaux:
             r = norm(raw)
             if not r["bssid"]: continue
             rows.append((vu, r["bssid"], r["ssid"], r["canal"], r["freq"],
-                         r["rssi"], r["securite"], lat, lon, prec))
+                         r["rssi"], r["securite"], lat, lon, prec, age, prov, vit, _session["id"]))
             with _lock:
                 e = _store.get(r["bssid"], {"vu_count": 0})
                 e.update(bssid=r["bssid"], ssid=r["ssid"], canal=r["canal"],
@@ -113,18 +168,84 @@ def _boucle_scan(con):
         if rows:
             with _lock:
                 con.executemany(
-                    "INSERT INTO releves (vu_le,bssid,ssid,canal,freq,rssi,securite,lat,lon,precision_m)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+                    "INSERT INTO releves (vu_le,bssid,ssid,canal,freq,rssi,securite,lat,lon,precision_m,"
+                    "pos_age_s,provider,vitesse_ms,session_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
                 con.commit()
         _stop.wait(SCAN_INTERVAL)
 
-def _boucle_pos():
+def _maj_pos(con, lecture):
+    lat, lon, prec, age, prov, vit = lecture
+    if lat is None:
+        return False
+    with _lock:
+        inchangee = (_pos["lat"], _pos["lon"], _pos["prec"]) == (lat, lon, prec)
+        _pos.update(lat=lat, lon=lon, prec=prec, provider=prov, vitesse=vit,
+                    t=time.monotonic() - (age or 0))
+    if not inchangee:      # trace du parcours : indispensable pour savoir où wood est passé
+        with _lock:
+            con.execute("INSERT INTO traces (session_id,vu_le,lat,lon,precision_m,vitesse_ms,provider)"
+                        " VALUES (?,?,?,?,?,?,?)",
+                        (_session["id"], _maintenant(), lat, lon, prec, vit, prov))
+            con.commit()
+    return True
+
+def _boucle_pos(con):
+    dernier_reseau = 0.0
     while not _stop.is_set():
-        lat, lon, prec = position()
-        if lat is not None:          # garde la dernière position connue si la lecture échoue
+        if _opts["gps"]:
+            # Mode --gps : dernière position GPS connue (immédiate, ne bloque pas le scan).
+            # Elle n'est fraîche que si le GPS du téléphone travaille (ex. une appli de
+            # navigation ouverte). Sinon, repli sur le réseau toutes les 30 s.
+            l = position("gps", "last")
+            frais = l[0] is not None and (l[3] or 0) <= 30
+            if frais:
+                _maj_pos(con, l)
+            elif time.monotonic() - dernier_reseau >= LOC_INTERVAL:
+                _maj_pos(con, position("network"))
+                dernier_reseau = time.monotonic()
+            _stop.wait(GPS_INTERVAL)
+        else:
+            _maj_pos(con, position("network"))   # garde la dernière position si la lecture échoue
+            _stop.wait(LOC_INTERVAL)
+
+# ---------- antennes mobiles ----------
+def _int(v):
+    try:
+        return int(v) if v is not None and int(v) not in (2147483647, -2147483648) else None
+    except (TypeError, ValueError):
+        return None
+
+def cellules():
+    d = cmd_json(["termux-telephony-cellinfo"], timeout=25)
+    return d if isinstance(d, list) else []
+
+def _boucle_cell(con):
+    while not _stop.is_set():
+        lat, lon, prec, age, _, _ = _pos_actuelle()
+        if lat is None:             # pas encore de position : un relevé d'antenne sans lieu ne sert à rien
+            _stop.wait(2); continue
+        rows = []
+        vu = _maintenant()
+        for c in cellules():
+            rows.append((_session["id"], vu, c.get("type"), 1 if c.get("registered") else 0,
+                         _int(c.get("mcc")), _int(c.get("mnc")),
+                         _int(c.get("ci") or c.get("cid") or c.get("nci")),
+                         _int(c.get("tac") or c.get("lac")), _int(c.get("pci") or c.get("psc")),
+                         _int(c.get("earfcn") or c.get("arfcn") or c.get("uarfcn") or c.get("nrarfcn")),
+                         _int(c.get("dbm")), _int(c.get("level")),
+                         lat, lon, prec, age, json.dumps(c, ensure_ascii=False)))
+        if rows:
             with _lock:
-                _pos.update(lat=lat, lon=lon, prec=prec)
-        _stop.wait(LOC_INTERVAL)
+                con.executemany(
+                    "INSERT INTO cellules (session_id,vu_le,type,enregistree,mcc,mnc,cid,tac,pci,arfcn,"
+                    "dbm,niveau,lat,lon,precision_m,pos_age_s,brut) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    rows)
+                con.commit()
+                _cells["n"] += len(rows)
+                reg = [r for r in rows if r[3]]
+                if reg:
+                    r = reg[0]; _cells["dernier"] = (r[2], r[10], r[4], r[5])
+        _stop.wait(CELL_INTERVAL)
 
 # ---------- affichage rich ----------
 def _barre(rssi):
@@ -169,15 +290,21 @@ def _rendu():
                   vendor(e.get("bssid")) or e.get("bssid", ""), str(e.get("vu_count", 0)))
     if pos["lat"]:
         acc = f" ±{int(pos['prec'])}m" if pos.get("prec") else ""
-        gps = f"GPS {pos['lat']:.5f},{pos['lon']:.5f}{acc}"
+        age = f" il y a {int(time.monotonic() - pos['t'])}s" if pos.get("t") else ""
+        src = (pos.get("provider") or "?")[:3]
+        gps = f"{src} {pos['lat']:.5f},{pos['lon']:.5f}{acc}{age}"
     else:
         gps = "GPS …"
+    with _lock:
+        nc, dc = _cells["n"], _cells["dernier"]
+    cell = (f"   📶 {dc[0]} {dc[1]} dBm ({dc[2]}-{dc[3]}) · {nc} relevés" if dc
+            else ("   📶 …" if _opts["cell"] else ""))
     nb = f"{len(items)}/{tous}" if (_filtre["open"] or _filtre["ch"] is not None) else str(tous)
     entete = Text.assemble(
         ("WOOD ", "bold bright_green"), (f"v{VERSION}   ", "green"),
         (f"{os.cpu_count() or '?'} cœurs   ", "white"),
         (f"{nb} bornes   ", "bold white"),
-        (f"{ouverts} ouvertes   ", "red"), (gps, "cyan"),
+        (f"{ouverts} ouvertes   ", "red"), (gps, "cyan"), (cell, "magenta"),
         ("   [Ctrl-C quitter]", "dim"))
     return Panel(Group(entete, t), border_style="green",
                  title="collecteur Wi-Fi passif — temps réel")
@@ -190,9 +317,14 @@ def cmd_live(a):
         print("Le module 'rich' manque.  Installe-le :  pip install rich"); return
     _filtre["open"] = getattr(a, "open", False)
     _filtre["ch"] = getattr(a, "ch", None)
+    _opts["gps"] = getattr(a, "gps", False)
+    _opts["cell"] = not getattr(a, "sans_cell", False)
     con = connexion()
+    session_debut(con, "gps" if _opts["gps"] else "network")
     threading.Thread(target=_boucle_scan, args=(con,), daemon=True).start()
-    threading.Thread(target=_boucle_pos, daemon=True).start()
+    threading.Thread(target=_boucle_pos, args=(con,), daemon=True).start()
+    if _opts["cell"]:
+        threading.Thread(target=_boucle_cell, args=(con,), daemon=True).start()
     try:
         with Live(_rendu(), refresh_per_second=4, screen=True) as live:
             while not _stop.is_set():
@@ -200,20 +332,24 @@ def cmd_live(a):
     except KeyboardInterrupt:
         pass
     finally:
-        _stop.set(); time.sleep(0.3); con.close()
+        _stop.set(); time.sleep(0.3)
         with _lock:
-            print(f"arrêt. {len(_store)} bornes uniques vues cette session.")
+            session_fin(con)
+        con.close()
+        with _lock:
+            print(f"arrêt. {len(_store)} bornes uniques · {_cells['n']} relevés d'antennes cette session.")
 
 def cmd_scan(a):
     con = connexion()
-    lat, lon, prec = position()
+    lat, lon, prec, age, prov, vit = position()
     reseaux = scanner()
     vu = datetime.now(timezone.utc).isoformat()
     for raw in reseaux:
         r = norm(raw)
-        con.execute("INSERT INTO releves (vu_le,bssid,ssid,canal,freq,rssi,securite,lat,lon,precision_m)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (vu, r["bssid"], r["ssid"], r["canal"], r["freq"], r["rssi"], r["securite"], lat, lon, prec))
+        con.execute("INSERT INTO releves (vu_le,bssid,ssid,canal,freq,rssi,securite,lat,lon,precision_m,"
+                    "pos_age_s,provider,vitesse_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (vu, r["bssid"], r["ssid"], r["canal"], r["freq"], r["rssi"], r["securite"],
+                     lat, lon, prec, age, prov, vit))
     con.commit()
     print(f"{len(reseaux)} réseaux captés et enregistrés.\n")
     for raw in reseaux:
@@ -241,7 +377,40 @@ def cmd_stats(a):
     for ssid, bssid, n in q("""SELECT ssid,bssid,COUNT(*) c FROM releves
                 GROUP BY bssid ORDER BY c DESC LIMIT 5""").fetchall():
         print(f"   {ssid:<22} {bssid}  ({n}×)")
+
+    # Qualité de position : c'est elle qui fait la valeur géographique des relevés
+    geo, p50, bon = q("""SELECT COUNT(*) FILTER (WHERE lat IS NOT NULL),
+        (SELECT precision_m FROM releves WHERE precision_m IS NOT NULL ORDER BY precision_m
+         LIMIT 1 OFFSET (SELECT COUNT(*)/2 FROM releves WHERE precision_m IS NOT NULL)),
+        COUNT(*) FILTER (WHERE precision_m <= 50) FROM releves""").fetchone()
+    print("\nQualité de position :")
+    print(f"   géolocalisés         {geo} / {total} ({100*geo/total:.0f} %)")
+    if p50 is not None:
+        print(f"   précision médiane    ±{p50:.0f} m")
+        print(f"   précision ≤ 50 m     {bon} ({100*bon/total:.0f} %)")
+
+    ns = q("SELECT COUNT(*) FROM sessions").fetchone()[0]
+    if ns:
+        km = 0.0
+        pts = q("SELECT session_id, lat, lon FROM traces WHERE lat IS NOT NULL ORDER BY session_id, id").fetchall()
+        for (s1, la1, lo1), (s2, la2, lo2) in zip(pts, pts[1:]):
+            if s1 == s2:
+                km += _distance_km(la1, lo1, la2, lo2)
+        print(f"\nSessions : {ns} · parcours enregistré : {km:.1f} km ({len(pts)} points de trace)")
+
+    nc = q("SELECT COUNT(*) FROM cellules").fetchone()[0]
+    if nc:
+        print(f"\nAntennes mobiles : {nc} relevés")
+        for mcc, mnc, typ, n, dbm in q("""SELECT mcc, mnc, type, COUNT(*), ROUND(AVG(dbm))
+                FROM cellules WHERE enregistree = 1 GROUP BY mcc, mnc, type ORDER BY 4 DESC""").fetchall():
+            print(f"   {mcc}-{mnc} {typ or '?':<6} {n:>6} relevés · signal moyen {dbm} dBm")
     con.close()
+
+def _distance_km(la1, lo1, la2, lo2):
+    r = math.radians
+    a = (math.sin(r(la2 - la1) / 2) ** 2
+         + math.cos(r(la1)) * math.cos(r(la2)) * math.sin(r(lo2 - lo1) / 2) ** 2)
+    return 6371 * 2 * math.asin(math.sqrt(a))
 
 def cmd_channels(a):
     con = connexion()
@@ -281,7 +450,78 @@ def cmd_twins(a):
     print("drapeau rouge = même nom mais sécurité qui change (ex. une copie OPEN")
     print("d'un réseau WPA2) ou un constructeur incohérent.")
 
+# ---------- export GIDAT (pseudonymisé, incrémental) ----------
+# wood garde ses données brutes. Ce qui part vers GIDAT est minimisé SUR LE TÉLÉPHONE :
+#   · BSSID remplacé par un pseudonyme HMAC-SHA256 (clé secrète locale ~/.wood/gidat.key) :
+#     on peut compter les bornes uniques et suivre leur évolution, pas les identifier ;
+#   · SSID jamais exporté (seulement « masqué » oui/non) ;
+#   · seuls les relevés géolocalisés partent ; chaque export ne contient que les nouveautés.
+def _cle_gidat():
+    f = os.path.expanduser("~/.wood/gidat.key")
+    if not os.path.exists(f):
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f, "w") as fh:
+            fh.write(secrets.token_hex(32))
+        os.chmod(f, 0o600)
+    return bytes.fromhex(open(f).read().strip())
+
+def _pseudo(cle, valeur):
+    return hmac.new(cle, valeur.strip().lower().encode(), hashlib.sha256).hexdigest()[:20]
+
+def cmd_export_gidat(a):
+    con = connexion()
+    cle = _cle_gidat()
+    etat = con.execute("SELECT releve, cellule, trace FROM export_etat WHERE cible='gidat'").fetchone()
+    etat = (0, 0, 0) if (etat is None or getattr(a, "tout", False)) else etat
+    dossier = os.path.expanduser("~/.wood/gidat")
+    os.makedirs(dossier, exist_ok=True)
+    out = os.path.join(dossier, f"wood_gidat_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{secrets.token_hex(2)}.jsonl")
+    n = {"wifi": 0, "cell": 0, "trace": 0}
+    maxi = list(etat)
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"t": "meta", "producteur": "wood", "version": VERSION, "format": 1,
+                            "exporte_le": _maintenant(), "appareil": _pseudo(cle, "appareil")[:12],
+                            "depuis": dict(zip(("releve", "cellule", "trace"), etat))}) + "\n")
+        for (i, vu, bssid, ssid, canal, freq, rssi, sec, lat, lon, prec, age, prov, vit, sid) in con.execute(
+                """SELECT id, vu_le, bssid, ssid, canal, freq, rssi, securite, lat, lon, precision_m,
+                          pos_age_s, provider, vitesse_ms, session_id
+                   FROM releves WHERE id > ? AND lat IS NOT NULL AND bssid IS NOT NULL ORDER BY id""",
+                (etat[0],)):
+            f.write(json.dumps({"t": "wifi", "vu": vu, "b": _pseudo(cle, bssid), "sec": secu_tag(sec or ""),
+                                "masque": ssid in (None, "", "(masqué)"), "f": freq, "ch": canal, "rssi": rssi,
+                                "lat": lat, "lon": lon, "prec": prec, "age": age, "prov": prov,
+                                "v": vit, "s": sid}) + "\n")
+            n["wifi"] += 1; maxi[0] = i
+        for (i, sid, vu, typ, reg, mcc, mnc, cid, tac, pci, arfcn, dbm, niv, lat, lon, prec, age) in con.execute(
+                """SELECT id, session_id, vu_le, type, enregistree, mcc, mnc, cid, tac, pci, arfcn,
+                          dbm, niveau, lat, lon, precision_m, pos_age_s
+                   FROM cellules WHERE id > ? AND lat IS NOT NULL ORDER BY id""", (etat[1],)):
+            f.write(json.dumps({"t": "cell", "vu": vu, "type": typ, "reg": bool(reg), "mcc": mcc, "mnc": mnc,
+                                "cid": cid, "tac": tac, "pci": pci, "arfcn": arfcn, "dbm": dbm, "niv": niv,
+                                "lat": lat, "lon": lon, "prec": prec, "age": age, "s": sid}) + "\n")
+            n["cell"] += 1; maxi[1] = i
+        for (i, sid, vu, lat, lon, prec, vit, prov) in con.execute(
+                """SELECT id, session_id, vu_le, lat, lon, precision_m, vitesse_ms, provider
+                   FROM traces WHERE id > ? ORDER BY id""", (etat[2],)):
+            f.write(json.dumps({"t": "trace", "vu": vu, "lat": lat, "lon": lon, "prec": prec,
+                                "v": vit, "prov": prov, "s": sid}) + "\n")
+            n["trace"] += 1; maxi[2] = i
+    if not any(n.values()):
+        os.remove(out); con.close()
+        print("Export GIDAT : rien de nouveau depuis le dernier export.")
+        return None
+    con.execute("""INSERT INTO export_etat (cible, releve, cellule, trace, le) VALUES ('gidat',?,?,?,?)
+                   ON CONFLICT(cible) DO UPDATE SET releve=excluded.releve, cellule=excluded.cellule,
+                   trace=excluded.trace, le=excluded.le""", (*maxi, _maintenant()))
+    con.commit(); con.close()
+    print(f"Export GIDAT : {out}")
+    print(f"   {n['wifi']} relevés Wi-Fi (BSSID pseudonymisés, sans SSID) · "
+          f"{n['cell']} relevés d'antennes · {n['trace']} points de trace")
+    return out
+
 def cmd_export(a):
+    if a.format == "gidat":
+        return cmd_export_gidat(a)
     con = connexion()
     rows = con.execute("SELECT vu_le,bssid,ssid,canal,freq,rssi,securite,lat,lon,precision_m FROM releves").fetchall()
     con.close()
@@ -434,16 +674,23 @@ def main():
     charger_oui()
     p = argparse.ArgumentParser(prog="wood", description="Collecteur passif de beacons Wi-Fi, temps réel (Termux)")
     sub = p.add_subparsers(dest="cmd")
+    def options_live(pp):
+        pp.add_argument("--open", action="store_true", help="n'afficher que les réseaux ouverts")
+        pp.add_argument("--ch", type=int, help="n'afficher qu'un canal")
+        pp.add_argument("--gps", action="store_true",
+                        help="utiliser la dernière position GPS (plus précise si le GPS travaille), repli réseau")
+        pp.add_argument("--sans-cell", action="store_true", help="ne pas relever les antennes mobiles")
+    options_live(p)
     pl = sub.add_parser("live", help="dashboard temps réel (défaut)")
-    pl.add_argument("--open", action="store_true", help="n'afficher que les réseaux ouverts")
-    pl.add_argument("--ch", type=int, help="n'afficher qu'un canal")
+    options_live(pl)
     sub.add_parser("scan", help="un scan unique immédiat")
     sub.add_parser("stats", help="bilan de la base")
     sub.add_parser("channels", help="occupation des canaux")
     sub.add_parser("twins", help="détecte les SSID à plusieurs bornes (evil twin)")
     sub.add_parser("map", help="génère une carte HTML des bornes géolocalisées")
-    pe = sub.add_parser("export", help="exporte la base (csv/json/gpx)")
-    pe.add_argument("format", nargs="?", default="csv", choices=["csv", "json", "gpx"])
+    pe = sub.add_parser("export", help="exporte la base (csv/json/gpx, ou gidat : pseudonymisé et incrémental)")
+    pe.add_argument("format", nargs="?", default="csv", choices=["csv", "json", "gpx", "gidat"])
+    pe.add_argument("--tout", action="store_true", help="gidat : tout réexporter depuis le début")
     pt = sub.add_parser("track", help="suit le signal d'une borne (BSSID)")
     pt.add_argument("bssid")
     sub.add_parser("update", help="met à jour wood depuis GitHub")
