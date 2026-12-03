@@ -9,7 +9,8 @@ SCAN_INTERVAL = 2
 LOC_INTERVAL  = 30      # positionnement réseau (mode par défaut, éprouvé)
 GPS_INTERVAL  = 10      # mode --gps : lecture de la dernière position GPS (rapide, non bloquante)
 CELL_INTERVAL = 15      # lecture des antennes mobiles
-VERSION = "0.4.2"
+VERSION = "0.5.0"
+ROUTE_INTERVAL = 3      # mode --route : une mesure de vibrations toutes les 3 s
 JOB_ID  = 4242          # identifiant du job Android d'envoi automatique
 
 # ---------- état partagé ----------
@@ -18,7 +19,8 @@ _store  = {}   # bssid -> {bssid, ssid, canal, securite, rssi, freq, vu_count, l
 _pos    = {"lat": None, "lon": None, "prec": None, "t": None, "provider": None, "vitesse": None}
 _session = {"id": None}
 _cells  = {"n": 0, "dernier": None}   # dernier = (type, dbm, mcc, mnc)
-_opts   = {"gps": False, "cell": True}
+_opts   = {"gps": False, "cell": True, "route": False}
+_route  = {"n": 0, "dernier": None}   # dernier = (rms, vitesse)
 _stop   = threading.Event()
 _filtre = {"open": False, "ch": None}
 
@@ -73,8 +75,20 @@ def connexion():
         CREATE TABLE IF NOT EXISTS export_etat (
             cible TEXT PRIMARY KEY, releve INTEGER DEFAULT 0,
             cellule INTEGER DEFAULT 0, trace INTEGER DEFAULT 0, le TEXT);
+        CREATE TABLE IF NOT EXISTS signalements (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, uuid TEXT UNIQUE, vu_le TEXT, type TEXT, note TEXT,
+            lat REAL, lon REAL, precision_m REAL, pos_age_s REAL, provider TEXT,
+            photo TEXT, photo_sha256 TEXT, session_id INTEGER);
+        CREATE TABLE IF NOT EXISTS route (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, vu_le TEXT,
+            rms REAL, maxi REAL, n INTEGER, vitesse_ms REAL,
+            lat REAL, lon REAL, precision_m REAL, pos_age_s REAL);
         CREATE INDEX IF NOT EXISTS releves_bssid ON releves (bssid);
     """)
+    etat_cols = {r[1] for r in con.execute("PRAGMA table_info(export_etat)")}
+    for col in ("signal", "route"):
+        if col not in etat_cols:
+            con.execute(f"ALTER TABLE export_etat ADD COLUMN {col} INTEGER DEFAULT 0")
     con.commit()
     return con
 
@@ -220,6 +234,54 @@ def cellules():
     d = cmd_json(["termux-telephony-cellinfo"], timeout=25)
     return d if isinstance(d, list) else []
 
+# ---------- état des routes (accéléromètre) ----------
+# Toutes les 3 s : 50 mesures à 20 ms (1 s). On calcule la variation de la norme de
+# l'accélération autour de sa moyenne (insensible à l'orientation du téléphone) :
+# RMS en m/s². Plus c'est haut, plus ça secoue. N'a de sens qu'en roulant.
+def _lire_json_multiples(txt):
+    dec, i, out = json.JSONDecoder(), 0, []
+    while i < len(txt):
+        while i < len(txt) and txt[i] in " \r\n\t,": i += 1
+        if i >= len(txt): break
+        try:
+            obj, i = dec.raw_decode(txt, i)
+        except ValueError:
+            break
+        out.append(obj)
+    return out
+
+def vibrations():
+    try:
+        out = subprocess.run(["termux-sensor", "-s", "accelerometer", "-d", "20", "-n", "50"],
+                             capture_output=True, text=True, timeout=25)
+    except Exception:
+        return None
+    normes = []
+    for obj in _lire_json_multiples(out.stdout):
+        for v in (obj.values() if isinstance(obj, dict) else []):
+            vals = v.get("values") if isinstance(v, dict) else None
+            if vals and len(vals) >= 3:
+                normes.append(math.sqrt(vals[0] ** 2 + vals[1] ** 2 + vals[2] ** 2))
+    if len(normes) < 10:
+        return None
+    m = sum(normes) / len(normes)
+    rms = math.sqrt(sum((x - m) ** 2 for x in normes) / len(normes))
+    return round(rms, 3), round(max(abs(x - m) for x in normes), 3), len(normes)
+
+def _boucle_route(con):
+    while not _stop.is_set():
+        mesure = vibrations()
+        lat, lon, prec, age, _, vit = _pos_actuelle()
+        if mesure and lat is not None:
+            rms, maxi, n = mesure
+            with _lock:
+                con.execute("INSERT INTO route (session_id,vu_le,rms,maxi,n,vitesse_ms,lat,lon,precision_m,pos_age_s)"
+                            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            (_session["id"], _maintenant(), rms, maxi, n, vit, lat, lon, prec, age))
+                con.commit()
+                _route["n"] += 1; _route["dernier"] = (rms, vit)
+        _stop.wait(ROUTE_INTERVAL)
+
 def _boucle_cell(con):
     while not _stop.is_set():
         lat, lon, prec, age, _, _ = _pos_actuelle()
@@ -300,6 +362,10 @@ def _rendu():
         nc, dc = _cells["n"], _cells["dernier"]
     cell = (f"   📶 {dc[0]} {dc[1]} dBm ({dc[2]}-{dc[3]}) · {nc} relevés" if dc
             else ("   📶 …" if _opts["cell"] else ""))
+    with _lock:
+        nr, dr = _route["n"], _route["dernier"]
+    if _opts["route"]:
+        cell += (f"   🛣 {dr[0]:.2f} m/s² · {nr} mesures" if dr else "   🛣 …")
     nb = f"{len(items)}/{tous}" if (_filtre["open"] or _filtre["ch"] is not None) else str(tous)
     entete = Text.assemble(
         ("WOOD ", "bold bright_green"), (f"v{VERSION}   ", "green"),
@@ -320,6 +386,7 @@ def cmd_live(a):
     _filtre["ch"] = getattr(a, "ch", None)
     _opts["gps"] = getattr(a, "gps", False)
     _opts["cell"] = not getattr(a, "sans_cell", False)
+    _opts["route"] = getattr(a, "route", False)
     con = connexion()
     # --gps (ou --wake) : empêche Android d'endormir la collecte écran éteint
     garder_eveille = _opts["gps"] or getattr(a, "wake", False)
@@ -330,6 +397,8 @@ def cmd_live(a):
     threading.Thread(target=_boucle_pos, args=(con,), daemon=True).start()
     if _opts["cell"]:
         threading.Thread(target=_boucle_cell, args=(con,), daemon=True).start()
+    if _opts["route"]:
+        threading.Thread(target=_boucle_route, args=(con,), daemon=True).start()
     try:
         with Live(_rendu(), refresh_per_second=4, screen=True) as live:
             while not _stop.is_set():
@@ -478,17 +547,17 @@ def _pseudo(cle, valeur):
 def cmd_export_gidat(a):
     con = connexion()
     cle = _cle_gidat()
-    etat = con.execute("SELECT releve, cellule, trace FROM export_etat WHERE cible='gidat'").fetchone()
-    etat = (0, 0, 0) if (etat is None or getattr(a, "tout", False)) else etat
+    etat = con.execute("SELECT releve, cellule, trace, signal, route FROM export_etat WHERE cible='gidat'").fetchone()
+    etat = (0, 0, 0, 0, 0) if (etat is None or getattr(a, "tout", False)) else tuple(x or 0 for x in etat)
     dossier = os.path.expanduser("~/.wood/gidat")
     os.makedirs(dossier, exist_ok=True)
     out = os.path.join(dossier, f"wood_gidat_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{secrets.token_hex(2)}.jsonl")
-    n = {"wifi": 0, "cell": 0, "trace": 0}
+    n = {"wifi": 0, "cell": 0, "trace": 0, "signal": 0, "route": 0}
     maxi = list(etat)
     with open(out, "w", encoding="utf-8") as f:
         f.write(json.dumps({"t": "meta", "producteur": "wood", "version": VERSION, "format": 1,
                             "exporte_le": _maintenant(), "appareil": _pseudo(cle, "appareil")[:12],
-                            "depuis": dict(zip(("releve", "cellule", "trace"), etat))}) + "\n")
+                            "depuis": dict(zip(("releve", "cellule", "trace", "signal", "route"), etat))}) + "\n")
         for (i, vu, bssid, ssid, canal, freq, rssi, sec, lat, lon, prec, age, prov, vit, sid) in con.execute(
                 """SELECT id, vu_le, bssid, ssid, canal, freq, rssi, securite, lat, lon, precision_m,
                           pos_age_s, provider, vitesse_ms, session_id
@@ -513,18 +582,116 @@ def cmd_export_gidat(a):
             f.write(json.dumps({"t": "trace", "vu": vu, "lat": lat, "lon": lon, "prec": prec,
                                 "v": vit, "prov": prov, "s": sid}) + "\n")
             n["trace"] += 1; maxi[2] = i
+        import base64
+        for (i, uid, vu, typ, note, lat, lon, prec, age, prov, photo, sha) in con.execute(
+                """SELECT id, uuid, vu_le, type, note, lat, lon, precision_m, pos_age_s, provider, photo,
+                          photo_sha256 FROM signalements WHERE id > ? ORDER BY id""", (etat[3],)):
+            rec = {"t": "signal", "id": uid, "vu": vu, "type": typ, "note": note, "lat": lat, "lon": lon,
+                   "prec": prec, "age": age, "prov": prov}
+            if photo and os.path.exists(photo) and os.path.getsize(photo) <= 8_000_000:
+                rec["photo_sha256"] = sha
+                rec["photo_b64"] = base64.b64encode(open(photo, "rb").read()).decode()
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            n["signal"] += 1; maxi[3] = i
+        for (i, sid, vu, rms, mx, nn, vit, lat, lon, prec, age) in con.execute(
+                """SELECT id, session_id, vu_le, rms, maxi, n, vitesse_ms, lat, lon, precision_m, pos_age_s
+                   FROM route WHERE id > ? ORDER BY id""", (etat[4],)):
+            f.write(json.dumps({"t": "route", "vu": vu, "rms": rms, "max": mx, "n": nn, "v": vit,
+                                "lat": lat, "lon": lon, "prec": prec, "age": age, "s": sid}) + "\n")
+            n["route"] += 1; maxi[4] = i
     if not any(n.values()):
         os.remove(out); con.close()
         print("Export GIDAT : rien de nouveau depuis le dernier export.")
         return None
-    con.execute("""INSERT INTO export_etat (cible, releve, cellule, trace, le) VALUES ('gidat',?,?,?,?)
+    con.execute("""INSERT INTO export_etat (cible, releve, cellule, trace, signal, route, le)
+                   VALUES ('gidat',?,?,?,?,?,?)
                    ON CONFLICT(cible) DO UPDATE SET releve=excluded.releve, cellule=excluded.cellule,
-                   trace=excluded.trace, le=excluded.le""", (*maxi, _maintenant()))
+                   trace=excluded.trace, signal=excluded.signal, route=excluded.route, le=excluded.le""",
+                (*maxi, _maintenant()))
     con.commit(); con.close()
     print(f"Export GIDAT : {out}")
     print(f"   {n['wifi']} relevés Wi-Fi (BSSID pseudonymisés, sans SSID) · "
-          f"{n['cell']} relevés d'antennes · {n['trace']} points de trace")
+          f"{n['cell']} relevés d'antennes · {n['trace']} points de trace · "
+          f"{n['signal']} signalement(s) · {n['route']} mesures de route")
     return out
+
+# ---------- signalements géolocalisés avec photo ----------
+TYPES_SIGNAL = {
+    "dechet": "🗑 dépôt de déchets", "inondation": "🌊 inondation / eau stagnante",
+    "route": "🕳 route dégradée / nid-de-poule", "eclairage": "💡 éclairage public en panne",
+    "caniveau": "🚧 caniveau bouché / à ciel ouvert", "autre": "📌 autre",
+}
+PHOTOS = os.path.expanduser("~/.wood/photos")
+
+def _dialogue(args):
+    d = cmd_json(["termux-dialog"] + args, timeout=300) or {}
+    return "" if d.get("code") == -2 else (d.get("text") or "").strip()   # -2 = annulé
+
+def _position_ponctuelle():
+    """Meilleure position disponible pour un signalement : GPS récent sinon réseau."""
+    g = position("gps", "last")
+    if g[0] is not None and (g[3] or 999) <= 30:
+        return g
+    return position("network")
+
+def _photo(uid):
+    os.makedirs(PHOTOS, exist_ok=True)
+    brut = os.path.join(PHOTOS, f"{uid}_brut.jpg")
+    final = os.path.join(PHOTOS, f"{uid}.jpg")
+    subprocess.run(["termux-camera-photo", "-c", "0", brut], capture_output=True, timeout=60)
+    if not os.path.exists(brut) or os.path.getsize(brut) == 0:
+        return None
+    try:   # réduction à 1600 px + suppression des métadonnées (EXIF) si Pillow est installé
+        from PIL import Image
+        im = Image.open(brut); im.thumbnail((1600, 1600))
+        im.convert("RGB").save(final, "JPEG", quality=80)
+        os.remove(brut)
+    except Exception:
+        os.replace(brut, final)
+    return final
+
+def cmd_signal(a):
+    import uuid
+    typ = a.type
+    if not typ:   # sans argument : choix à l'écran (pratique sur le téléphone)
+        choix = _dialogue(["sheet", "-t", "Signaler", "-v", ",".join(TYPES_SIGNAL.values())])
+        typ = next((k for k, v in TYPES_SIGNAL.items() if v == choix), None)
+        if not typ:
+            print("Signalement annulé."); return
+    if typ not in TYPES_SIGNAL:
+        print(f"Type inconnu. Types : {', '.join(TYPES_SIGNAL)}"); return
+    note = a.note if a.note is not None else _dialogue(["text", "-t", "Note (facultative)"])
+    print("Position…")
+    lat, lon, prec, age, prov, _ = _position_ponctuelle()
+    if lat is None:
+        print("✗ position introuvable (GPS/réseau). Signalement non enregistré."); return
+    uid = str(uuid.uuid4())
+    photo = None
+    if not a.sans_photo:
+        print("Photo : cadre l'objet signalé, pas les personnes ni les plaques.")
+        photo = _photo(uid)
+        if not photo:
+            print("⚠ photo impossible (autorisation Caméra pour Termux:API ?) — signalement enregistré sans photo.")
+    sha = hashlib.sha256(open(photo, "rb").read()).hexdigest() if photo else None
+    con = connexion()
+    con.execute("""INSERT INTO signalements (uuid,vu_le,type,note,lat,lon,precision_m,pos_age_s,provider,
+                   photo,photo_sha256) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (uid, _maintenant(), typ, note or None, lat, lon, prec, age, prov, photo, sha))
+    con.commit(); con.close()
+    print(f"✔ {TYPES_SIGNAL[typ]} enregistré · {lat:.5f},{lon:.5f} ±{int(prec or 0)} m"
+          + (f" · photo {os.path.getsize(photo) // 1024} Ko" if photo else ""))
+    print("  Il partira vers GIDAT au prochain 'wood push'.")
+
+def cmd_signalements(a):
+    con = connexion()
+    rows = con.execute("""SELECT vu_le, type, note, precision_m, photo IS NOT NULL FROM signalements
+                          ORDER BY id DESC LIMIT 20""").fetchall()
+    total = con.execute("SELECT COUNT(*) FROM signalements").fetchone()[0]
+    con.close()
+    print(f"{total} signalement(s). Les plus récents :\n")
+    for vu, typ, note, prec, ph in rows:
+        print(f"  {vu[:16].replace('T', ' ')}  {TYPES_SIGNAL.get(typ, typ):<34} ±{int(prec or 0)} m"
+              f"{'  📷' if ph else ''}{('  « ' + note + ' »') if note else ''}")
 
 CLE_PUSH = os.path.expanduser("~/.ssh/wood_push")
 SCRIPT_AUTO = os.path.expanduser("~/.wood/push-auto.sh")
@@ -763,6 +930,8 @@ def main():
         pp.add_argument("--gps", action="store_true",
                         help="utiliser la dernière position GPS (plus précise si le GPS travaille), repli réseau")
         pp.add_argument("--sans-cell", action="store_true", help="ne pas relever les antennes mobiles")
+        pp.add_argument("--route", action="store_true",
+                        help="mesurer l'état de la route (vibrations) — téléphone calé, en roulant")
         pp.add_argument("--wake", action="store_true",
                         help="garder le téléphone éveillé (automatique avec --gps)")
     options_live(p)
@@ -779,6 +948,11 @@ def main():
     pp = sub.add_parser("push", help="exporte et envoie les nouveaux relevés à GIDAT (ssh gidat)")
     pp.add_argument("--tout", action="store_true", help="tout réexporter depuis le début")
     pp.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
+    ps = sub.add_parser("signal", help="signaler (photo + position) : " + ", ".join(TYPES_SIGNAL))
+    ps.add_argument("type", nargs="?", choices=list(TYPES_SIGNAL), help="sans type : choix à l'écran")
+    ps.add_argument("--note", help="note courte")
+    ps.add_argument("--sans-photo", action="store_true")
+    sub.add_parser("signalements", help="liste les signalements enregistrés")
     pa = sub.add_parser("auto", help="envoi automatique quotidien à GIDAT (Wi-Fi + charge)")
     pa.add_argument("action", nargs="?", default="status", choices=["on", "off", "status"])
     pt = sub.add_parser("track", help="suit le signal d'une borne (BSSID)")
@@ -787,7 +961,8 @@ def main():
     sub.add_parser("upgrade", help="met à jour wood depuis GitHub (alias)")
     a = p.parse_args()
     cmds = {"live": cmd_live, "scan": cmd_scan, "stats": cmd_stats, "channels": cmd_channels,
-            "twins": cmd_twins, "map": cmd_map, "export": cmd_export, "push": cmd_push, "auto": cmd_auto, "track": cmd_track,
+            "twins": cmd_twins, "map": cmd_map, "export": cmd_export, "push": cmd_push, "auto": cmd_auto, "signal": cmd_signal,
+            "signalements": cmd_signalements, "track": cmd_track,
             "update": cmd_upgrade, "upgrade": cmd_upgrade}
     cmds.get(a.cmd, cmd_live)(a)
 

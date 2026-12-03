@@ -5,6 +5,9 @@ set -e
 echo ">> Dépendances (python, termux-api)..."
 pkg install -y python termux-api
 
+echo ">> Réduction des photos de signalement (Pillow, facultatif)..."
+pkg install -y python-pillow || echo "   (Pillow indisponible : les photos seront envoyées en taille réelle)"
+
 echo ">> Module d'affichage (rich)..."
 pip install --upgrade rich
 

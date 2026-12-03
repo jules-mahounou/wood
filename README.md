@@ -61,6 +61,10 @@ le vrai sniffing continu demanderait le root + une puce compatible.)
 | `wood --open`       | dashboard, seulement les réseaux ouverts                     |
 | `wood --ch 6`       | dashboard, seulement le canal 6                              |
 | `wood --gps`        | dashboard, position GPS si disponible (repli réseau), garde le téléphone éveillé |
+| `wood --route`      | dashboard + **état de la route** (vibrations), téléphone calé, en roulant |
+| `wood signal`       | **signalement** photo + position (choix du type à l'écran)    |
+| `wood signal dechet --note "…"` | signalement direct : dechet, inondation, route, eclairage, caniveau, autre |
+| `wood signalements` | liste des signalements enregistrés                           |
 | `wood --wake`       | dashboard, garde le téléphone éveillé (écran éteint)          |
 | `wood --sans-cell`  | dashboard, sans relever les antennes mobiles                 |
 | `wood scan`         | un scan unique immédiat, l'affiche et l'enregistre           |
@@ -111,6 +115,27 @@ géolocalisés depuis le dernier export, minimisés **sur le téléphone** :
 `~/.ssh/config`, modifiable avec la variable `WOOD_GIDAT_HOTE`). Les exports envoyés sont
 rangés dans `~/.wood/gidat/envoyes/` ; un envoi raté reste en attente et sera retenté au
 prochain `wood push`. Le serveur ignore les relevés déjà reçus.
+
+### Signalements
+
+`wood signal` ouvre un choix à l'écran (déchets, inondation, route dégradée, éclairage,
+caniveau, autre), demande une note facultative, prend la position puis une photo avec la
+caméra arrière. La photo est réduite à 1600 px et ses métadonnées sont retirées (si Pillow
+est installé). **Cadre l'objet signalé, pas les personnes ni les plaques d'immatriculation.**
+Le signalement part vers GIDAT au prochain `wood push`.
+
+Il faut autoriser la **caméra** pour Termux:API (Réglages Android → Applications →
+Termux:API → Autorisations).
+
+Astuce : un raccourci sur l'écran d'accueil avec **Termux:Widget** (`~/.shortcuts/signaler`
+contenant `wood signal`) permet de signaler en un geste.
+
+### État des routes
+
+`wood --route` mesure les vibrations toutes les 3 s (accéléromètre) : l'écart-type de
+l'accélération, en m/s², insensible à l'orientation du téléphone. Les mesures n'ont de sens
+**qu'en roulant, téléphone calé** (support de guidon, poche fermée). GIDAT ne garde que les
+mesures prises entre 10 et 90 km/h et compare les tronçons entre eux.
 
 ### Envoi automatique
 
