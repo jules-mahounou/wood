@@ -149,7 +149,9 @@ wood qui consomme ton forfait** :
 - un **plafond par jour** (100 Mo par défaut, soit au moins 20 tests ; `--debit 300` pour 300 Mo) ;
 - **jamais à travers un Wi-Fi** : si le téléphone est connecté à une borne, wood attend. Laisse le
   Wi-Fi **allumé mais non connecté**, pour que le scan des bornes continue ;
-- un test **sans débit est enregistré aussi** : c'est ce qui révèle les zones blanches.
+- un test **sans débit est gardé seulement s'il est encadré par deux tests réussis** dans la même
+  session : c'est ce qui révèle les zones blanches, sans les confondre avec un forfait épuisé.
+  Commence et termine donc ton parcours là où Internet fonctionne.
 
 En double SIM, seul l'opérateur qui porte les **données mobiles** est testé. Pour comparer,
 change de SIM de données dans les réglages Android, relance wood et refais le parcours.
