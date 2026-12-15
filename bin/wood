@@ -9,7 +9,7 @@ SCAN_INTERVAL = 2
 LOC_INTERVAL  = 30      # positionnement réseau (mode par défaut, éprouvé)
 GPS_INTERVAL  = 10      # mode --gps : lecture de la dernière position GPS (rapide, non bloquante)
 CELL_INTERVAL = 15      # lecture des antennes mobiles
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 ROUTE_INTERVAL = 3      # mode --route : une mesure de vibrations toutes les 3 s
 DEBIT_HOTE    = os.environ.get("WOOD_DEBIT_HOTE", "speed.cloudflare.com")
 DEBIT_OCTETS  = 5_000_000   # un test s'arrête à 5 Mo…
@@ -25,7 +25,7 @@ _pos    = {"lat": None, "lon": None, "prec": None, "t": None, "provider": None, 
 _session = {"id": None}
 _cells  = {"n": 0, "dernier": None, "mnc": {}}   # dernier = (type, dbm, mcc, mnc) ; mnc -> (type, dbm, t)
 _opts   = {"gps": False, "cell": True, "route": False, "debit": 0}
-_debit  = {"n": 0, "echecs": 0, "mnc": None, "octets": 0, "etat": "démarrage", "dernier": None}
+_debit  = {"n": 0, "echecs": 0, "mnc": None, "octets": 0, "attente": 0, "etat": "démarrage", "dernier": None}
 _route  = {"n": 0, "dernier": None}   # dernier = (rms, vitesse)
 _stop   = threading.Event()
 _filtre = {"open": False, "ch": None}
@@ -326,7 +326,8 @@ def _boucle_cell(con):
 # ---------- débit mobile (--debit) ----------
 # SEULE fonction de wood qui consomme des données : elle télécharge un fichier de test.
 # Un test par carreau de ~250 m, jamais en Wi-Fi, avec un plafond de données par jour.
-# Un échec est enregistré aussi : pas d'Internet à un endroit, c'est une information.
+# Un échec n'est gardé que s'il est encadré par deux tests réussis dans la même session :
+# sinon, rien ne distingue une zone blanche d'un forfait épuisé ou de données coupées.
 OPERATEURS = {2: "Moov", 3: "MTN", 7: "Celtiis"}                  # MNC (MCC 616)
 ASN_MNC = {37424: 3, 37136: 2, 28683: 7, 328228: 7}                # réseau Internet -> MNC
 _ip_mnc = {}
@@ -393,7 +394,7 @@ def tester_debit():
     return r
 
 def _boucle_debit(con):
-    faits = []
+    faits, en_attente = [], []      # en_attente : échecs que seul un prochain succès confirmera
     with _lock:
         _debit["octets"] = con.execute("SELECT COALESCE(SUM(octets),0) FROM debits WHERE vu_le >= ?",
                                        (_maintenant()[:10],)).fetchone()[0]
@@ -418,17 +419,26 @@ def _boucle_debit(con):
             r = tester_debit()
         except ServeurIndisponible as e:
             _debit["etat"] = f"serveur de test indisponible ({e})"; _stop.wait(600); continue
+        if r["mbps"] is None and not _debit["n"]:
+            with _lock:
+                _debit["octets"] += r["octets"]
+            _debit["etat"] = "pas d'Internet : données mobiles activées ? forfait ?"
+            _stop.wait(30); continue
         mnc = _mnc_de(r["ip"]) if r["ip"] else _debit["mnc"]   # échec total : dernier opérateur connu
         with _lock:
             typ, dbm, t = _cells["mnc"].get(mnc, (None, None, None))
             if t is None or time.monotonic() - t > 45: typ = dbm = None
-            con.execute("INSERT INTO debits (session_id,vu_le,mbps,latence_ms,octets,mnc,type,dbm,serveur,erreur,"
-                        "vitesse_ms,lat,lon,precision_m,pos_age_s) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (_session["id"], vu, r["mbps"], r["latence"], r["octets"], mnc, typ, dbm, r["serveur"],
-                         r["erreur"], vit, lat, lon, prec, age))
-            con.commit()
+            en_attente.append((_session["id"], vu, r["mbps"], r["latence"], r["octets"], mnc, typ, dbm,
+                               r["serveur"], r["erreur"], vit, lat, lon, prec, age))
+            if r["mbps"] is not None:
+                con.executemany("INSERT INTO debits (session_id,vu_le,mbps,latence_ms,octets,mnc,type,dbm,serveur,"
+                                "erreur,vitesse_ms,lat,lon,precision_m,pos_age_s) "
+                                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", en_attente)
+                con.commit()
+                _debit["n"] += len(en_attente); _debit["echecs"] += len(en_attente) - 1
+                en_attente = []
+            _debit["attente"] = len(en_attente)
             _debit["octets"] += r["octets"]; _debit["mnc"] = mnc
-            _debit["n"] += 1; _debit["echecs"] += r["mbps"] is None
             _debit["dernier"] = (r["mbps"], mnc)
         faits.append((lat, lon))
 
@@ -494,7 +504,8 @@ def _rendu():
         if d["dernier"]:
             mbps, mnc = d["dernier"]
             cell += (f"   ⇩ {f'{mbps:.1f} Mbps' if mbps is not None else 'pas de débit'} "
-                     f"{OPERATEURS.get(mnc, 'opérateur ?')} · {d['n']} tests")
+                     f"{OPERATEURS.get(mnc, 'opérateur ?')} · {d['n']} tests"
+                     + (f" (+{d['attente']} échecs à confirmer)" if d["attente"] else ""))
         else:
             cell += "   ⇩"
         cell += f" · {d['octets'] / 1e6:.0f}/{_opts['debit']} Mo · {d['etat']}"
@@ -554,6 +565,9 @@ def cmd_live(a):
             if _opts["debit"]:
                 print(f"débit : {_debit['n']} tests, dont {_debit['echecs']} sans débit · "
                       f"{_debit['octets'] / 1e6:.0f} Mo utilisés aujourd'hui.")
+                if _debit["attente"]:
+                    print(f"   {_debit['attente']} échec(s) en fin de parcours non gardé(s) : sans test réussi "
+                          "ensuite, impossible d'exclure un forfait épuisé.")
 
 def cmd_scan(a):
     con = connexion()
