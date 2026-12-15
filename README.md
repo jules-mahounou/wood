@@ -21,7 +21,8 @@ précédentes sont mises à niveau automatiquement, sans perte.
 > **Cadre légal.** `wood` est 100 % passif : il ne fait que *recevoir* des
 > ondes diffusées publiquement, exactement comme ton téléphone quand il liste
 > les réseaux disponibles. Il ne se connecte à aucun réseau, ne scanne aucun
-> port, n'envoie rien. Il n'inclut volontairement aucune capacité d'intrusion.
+> port, n'envoie rien. Seule exception, jamais active par défaut : `--debit`, qui
+> télécharge un fichier de test avec **ta** connexion mobile. Il n'inclut volontairement aucune capacité d'intrusion.
 
 ## Installation (Termux)
 
@@ -62,6 +63,8 @@ le vrai sniffing continu demanderait le root + une puce compatible.)
 | `wood --ch 6`       | dashboard, seulement le canal 6                              |
 | `wood --gps`        | dashboard, position GPS si disponible (repli réseau), garde le téléphone éveillé |
 | `wood --route`      | dashboard + **état de la route** (vibrations), téléphone calé, en roulant |
+| `wood --debit 100`  | dashboard + **débit mobile**, un test tous les 250 m, 100 Mo par jour au plus |
+| `wood --gps --route --debit` | **tout en une commande**                            |
 | `wood signal`       | **signalement** photo + position (choix du type à l'écran)    |
 | `wood signal dechet --note "…"` | signalement direct : dechet, inondation, route, eclairage, caniveau, autre |
 | `wood signalements` | liste des signalements enregistrés                           |
@@ -136,6 +139,24 @@ contenant `wood signal`) permet de signaler en un geste.
 l'accélération, en m/s², insensible à l'orientation du téléphone. Les mesures n'ont de sens
 **qu'en roulant, téléphone calé** (support de guidon, poche fermée). GIDAT ne garde que les
 mesures prises entre 10 et 90 km/h et compare les tronçons entre eux.
+
+### Débit mobile
+
+`wood --debit [Mo]` teste le débit descendant de ta connexion mobile. **C'est la seule option de
+wood qui consomme ton forfait** :
+
+- un test par tranche de **250 m** parcourus : 5 Mo ou 4 s au maximum ;
+- un **plafond par jour** (100 Mo par défaut, soit au moins 20 tests ; `--debit 300` pour 300 Mo) ;
+- **jamais à travers un Wi-Fi** : si le téléphone est connecté à une borne, wood attend. Laisse le
+  Wi-Fi **allumé mais non connecté**, pour que le scan des bornes continue ;
+- un test **sans débit est enregistré aussi** : c'est ce qui révèle les zones blanches.
+
+En double SIM, seul l'opérateur qui porte les **données mobiles** est testé. Pour comparer,
+change de SIM de données dans les réglages Android, relance wood et refais le parcours.
+
+Le fichier de test vient de Cloudflare (`speed.cloudflare.com`, modifiable avec
+`WOOD_DEBIT_HOTE`). L'opérateur est déduit de ton adresse publique via RIPEstat. Ces deux
+services voient donc ton adresse IP ; wood ne l'enregistre pas et ne l'exporte pas.
 
 ### Envoi automatique
 
